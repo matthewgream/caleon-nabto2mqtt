@@ -8,10 +8,12 @@
  * heating circuit's mode and target flow, the inputs - to <mqtt-topic>/system, and each output on its own, when it changes (and on
  * the refresh clock), to <mqtt-topic>/output/<output>. Every rooms-interval each room - its temperature, humidity, mode, season,
  * setpoint and vacation - to <mqtt-topic>/room/<index> (0-based, as caleon2mqtt's caleon/room/<index>). Every log-interval the
- * controller's message log, to <mqtt-topic>/log when it changes. Its firmware, to <mqtt-topic>/device. All retained, each with a ts.
+ * controller's message log, to <mqtt-topic>/log when it changes. Its firmware, to <mqtt-topic>/device. At the start and each refresh
+ * the zones (Settings > Zones: the rooms each zone valve is for, by the room's type), to <mqtt-topic>/zones, and each output says its
+ * rooms, each room its zones. All retained, each with a ts.
  *
  * And requests (the house's huustool protocol): <mqtt-topic>/request -> <mqtt-topic>/response - ping, describe, refresh, system, room,
- * log, and the writes: setpoint (a room's, in the mode it's in: the controller keeps a setpoint per mode, so it's remembered for that
+ * log, zones, and the writes: setpoint (a room's, in the mode it's in: the controller keeps a setpoint per mode, so it's remembered for that
  * mode, as when set in the app), mode (a room's or every room's: regular, eco, off) and vacation (until a time). <mqtt-topic>/status:
  * online, offline (its will). requests=read refuses the writes, none takes none.
  *
@@ -67,6 +69,10 @@
 #define STATUS_PARENT            "cal:19" // the menu: Expert > Service values
 #define STATUS_ACTION            "goto:9" //   > System Status (pages: cal:9, cal:9.1, ... each "forward")
 #define STATUS_PAGES_MAXIMUM     8
+#define ZONES_PARENT             "cal:1"  // the menu: Expert
+#define ZONES_SETTINGS           "goto:18" //  > Settings, then "Zones" > "Zone B".. > "Room": the rooms it's for (those highlighted)
+#define ZONES_MAXIMUM            16
+#define ZONES_RETRY              300   // the zones not read: tried again then
 #define STATUS_LINES_MAXIMUM     128
 #define LINE_MAXIMUM             128
 #define OUTPUTS_MAXIMUM          32
@@ -108,7 +114,7 @@ const struct option config_options[] = {
 bool debug = false;
 MqttConfig mqtt_config;
 const char *mqtt_topic;
-char topic_status[128], topic_system[128], topic_log[128], topic_device[128];
+char topic_status[128], topic_system[128], topic_log[128], topic_device[128], topic_zones[128];
 request_policy_t requests = REQUESTS_ALL;
 char nabto_device[128];
 const char *nabto_home, *nabto_profile, *nabto_password, *nabto_interface;
@@ -128,6 +134,7 @@ bool config(const int argc, const char *argv[]) {
     snprintf(topic_system, sizeof(topic_system), "%s/system", mqtt_topic);
     snprintf(topic_log, sizeof(topic_log), "%s/log", mqtt_topic);
     snprintf(topic_device, sizeof(topic_device), "%s/device", mqtt_topic);
+    snprintf(topic_zones, sizeof(topic_zones), "%s/zones", mqtt_topic);
     mqtt_config.status_topic = topic_status;
     const char *policy = config_get_string("requests", "all");
     if (!request_policy_parse(policy, &requests)) {
@@ -580,6 +587,56 @@ static void publish(const char *topic, cJSON *object) {
     }
 }
 
+int rooms_count = 0, rooms_said = ROOMS_MAXIMUM; // the rooms now, and those last published (at the start: any there might be)
+char rooms_type[ROOMS_MAXIMUM][32];               // each room's type (its icon), as listed: how a zone names its rooms
+
+// the zones (Settings > Zones): each one's output (System Status's "181.B Zone B") and the rooms it's for, by type, as the controller
+// keeps them (a room's type stays with it when the rooms move up or down the list)
+struct {
+    char zone[32], output[32];
+    int rooms;
+    char type[ROOMS_MAXIMUM][32];
+    int code[ROOMS_MAXIMUM];
+} zones[ZONES_MAXIMUM];
+int zones_count = 0;
+
+static int room_of_type(const char *type) {
+    for (int room = 0; room < rooms_count; room++)
+        if (strcmp(rooms_type[room], type) == 0)
+            return room;
+    return -1;
+}
+
+// the outputs (zones) a room is on, as ["181.B", ...]
+static void add_zones_of_room(cJSON *object, const int room) {
+    if (zones_count == 0 || room < 0 || room >= rooms_count)
+        return;
+    cJSON *list = cJSON_AddArrayToObject(object, "zones");
+    for (int z = 0; z < zones_count; z++)
+        for (int r = 0; r < zones[z].rooms; r++)
+            if (strcmp(zones[z].type[r], rooms_type[room]) == 0)
+                cJSON_AddItemToArray(list, cJSON_CreateString(zones[z].output));
+}
+
+// the rooms an output (zone) is for, as [{room, type}] (room: its index now, null if not in the list)
+static void add_rooms_of_output(cJSON *object, const char *output) {
+    for (int z = 0; z < zones_count; z++) {
+        if (strcmp(zones[z].output, output) != 0)
+            continue;
+        cJSON *list = cJSON_AddArrayToObject(object, "rooms");
+        for (int r = 0; r < zones[z].rooms; r++) {
+            cJSON *one = cJSON_CreateObject();
+            const int room = room_of_type(zones[z].type[r]);
+            if (room >= 0)
+                cJSON_AddNumberToObject(one, "room", room);
+            else
+                cJSON_AddNullToObject(one, "room");
+            cJSON_AddStringToObject(one, "type", zones[z].type[r]);
+            cJSON_AddItemToArray(list, one);
+        }
+    }
+}
+
 struct {
     char name[32];
     char state[64];
@@ -587,10 +644,14 @@ struct {
 int outputs_said_count = 0;
 cJSON *system_last = NULL; // the last read, for a request
 
-// System Status read and published, and each output that changed (or each, at a refresh)
-bool system_publish(const time_t ts, const bool everything) {
+bool zones_moved = false; // the zones (or the rooms they're for) changed: each output said again
+
+// System Status read and published, and each output that changed (or each, at a refresh, or when the zones moved)
+bool system_publish(const time_t ts, bool everything) {
     if (!status_read())
         return false;
+    everything = everything || zones_moved;
+    zones_moved = false;
     cJSON *system = status_parse(ts);
     publish(topic_system, system);
     const cJSON *output;
@@ -608,11 +669,12 @@ bool system_publish(const time_t ts, const bool everything) {
         }
         if (!everything && !first && strcmp(outputs_said[i].state, state) == 0)
             continue;
-        if (outputs_said[i].state[0] != '\0')
+        if (outputs_said[i].state[0] != '\0' && strcmp(outputs_said[i].state, state) != 0)
             printf("output: %s %s -> %s\n", output->string, outputs_said[i].state, state);
         snprintf(outputs_said[i].state, sizeof(outputs_said[i].state), "%s", state);
         cJSON *one = cJSON_Duplicate(output, true);
         cJSON_AddStringToObject(one, "output", output->string);
+        add_rooms_of_output(one, output->string);
         cJSON_AddNumberToObject(one, "ts", (double)ts);
         char topic[192];
         snprintf(topic, sizeof(topic), "%s/output/%s", mqtt_topic, output->string);
@@ -626,8 +688,6 @@ bool system_publish(const time_t ts, const bool everything) {
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
-
-int rooms_count = 0, rooms_said = ROOMS_MAXIMUM; // the rooms now, and those last published (at the start: any there might be)
 
 // a room's state, as the app reads and sets it: a string empty is left as it is, and a step (tdelta) of 0 leaves the setpoint. A mode
 // set ends a vacation; a vacation set ("YYYY-MM-DD HH:MM") starts one
@@ -666,6 +726,7 @@ cJSON *room_object(const time_t ts, const int room, const cJSON *listed, const c
         add_value(object, "tset", json_string(state, "tset"));
         add_text_or_null(object, "vacation", json_string(state, "vacation"));
     }
+    add_zones_of_room(object, room);
     cJSON_AddNumberToObject(object, "ts", (double)ts);
     return object;
 }
@@ -676,6 +737,150 @@ static void room_publish(const int room, cJSON *object) {
     publish(topic, object);
 }
 
+// a menu node entered from another (action_2, as the app's tap): the node, or NULL
+static cJSON *menu_enter(const char *id, const char *action) {
+    char query[256], id_raw[96], action_raw[96];
+    url_raw(id_raw, sizeof(id_raw), id);
+    url_raw(action_raw, sizeof(action_raw), action);
+    snprintf(query, sizeof(query), "action_2.json?id=%s&action=%s", id_raw, action_raw);
+    cJSON *node = nabto_call(query);
+    if (node != NULL && *json_string(node, "id") == '\0') {
+        snprintf(nabto_error, sizeof(nabto_error), "menu: %s from %s isn't a node", action, id);
+        cJSON_Delete(node);
+        node = NULL;
+    }
+    return node;
+}
+
+// a node's list (string_list_2 for a "string list", dynamic_list_2 for a "dynamic list"): its menu, or NULL
+static cJSON *menu_list(const char *query_name, const char *id) {
+    char query[256], id_raw[96];
+    url_raw(id_raw, sizeof(id_raw), id);
+    snprintf(query, sizeof(query), "%s.json?id=%s", query_name, id_raw);
+    return nabto_call(query);
+}
+
+// a node entered by the title of an entry in its string list: its id (into next), or false
+static bool menu_follow(const char *id, const char *title, char *next, const size_t size) {
+    cJSON *list = menu_list("string_list_2", id);
+    if (list == NULL)
+        return false;
+    const char *action = NULL;
+    const cJSON *entry;
+    cJSON_ArrayForEach(entry, cJSON_GetObjectItemCaseSensitive(list, "menu"))
+        if (strcmp(json_string(entry, "title"), title) == 0)
+            action = json_string(entry, "action");
+    cJSON *node = action != NULL && strncmp(action, "goto:", 5) == 0 ? menu_enter(id, action) : NULL;
+    if (action == NULL || strncmp(action, "goto:", 5) != 0)
+        snprintf(nabto_error, sizeof(nabto_error), "menu: no \"%s\" in %s", title, id);
+    cJSON_Delete(list);
+    if (node == NULL)
+        return false;
+    snprintf(next, size, "%s", json_string(node, "id"));
+    cJSON_Delete(node);
+    return true;
+}
+
+// an output's name from System Status (its label: "Zone B" is "181.B"), or the zone's own if not there
+static void output_of_zone(char *output, const size_t size, const char *zone) {
+    const cJSON *item, *outputs = cJSON_GetObjectItemCaseSensitive(system_last, "outputs"); // (none yet: NULL)
+    cJSON_ArrayForEach(item, outputs)
+        if (strcmp(json_string(item, "label"), zone) == 0) {
+            snprintf(output, size, "%s", item->string);
+            return;
+        }
+    snprintf(output, size, "%s", zone);
+}
+
+// the zones read from the menu, Expert > Settings > Zones > each "Zone X" > Room: the rooms highlighted are the zone's (each entry's
+// action is "bit:<code>", the room's type: never sent, it'd toggle the room). Only entering and reading: nothing's changed
+bool zones_read(void) {
+    char settings[64], list_id[64];
+    cJSON *node = menu_enter(ZONES_PARENT, ZONES_SETTINGS);
+    if (node == NULL)
+        return false;
+    snprintf(settings, sizeof(settings), "%s", json_string(node, "id"));
+    cJSON_Delete(node);
+    if (!menu_follow(settings, "Zones", list_id, sizeof(list_id)))
+        return false;
+    cJSON *list = menu_list("string_list_2", list_id);
+    if (list == NULL)
+        return false;
+    __typeof__(zones) found;
+    memset(found, 0, sizeof(found));
+    int count = 0;
+    bool ok = true;
+    const cJSON *entry;
+    cJSON_ArrayForEach(entry, cJSON_GetObjectItemCaseSensitive(list, "menu")) {
+        const char *title = json_string(entry, "title");
+        if (strncmp(title, "Zone ", 5) != 0 || count == ZONES_MAXIMUM)
+            continue;
+        char zone_id[64], room_id[64];
+        cJSON *zone = menu_enter(list_id, json_string(entry, "action"));
+        if (zone == NULL) {
+            ok = false;
+            break;
+        }
+        snprintf(zone_id, sizeof(zone_id), "%s", json_string(zone, "id"));
+        cJSON_Delete(zone);
+        cJSON *rooms = menu_follow(zone_id, "Room", room_id, sizeof(room_id)) ? menu_list("dynamic_list_2", room_id) : NULL;
+        if (rooms == NULL) {
+            ok = false;
+            break;
+        }
+        snprintf(found[count].zone, sizeof(found[count].zone), "%s", title);
+        output_of_zone(found[count].output, sizeof(found[count].output), title);
+        const cJSON *choice;
+        cJSON_ArrayForEach(choice, cJSON_GetObjectItemCaseSensitive(rooms, "menu")) {
+            const cJSON *highlighted = cJSON_GetObjectItemCaseSensitive(choice, "highlighted");
+            const char *action = json_string(choice, "action");
+            if (!cJSON_IsNumber(highlighted) || highlighted->valueint == 0 || found[count].rooms == ROOMS_MAXIMUM)
+                continue;
+            const int r = found[count].rooms++;
+            snprintf(found[count].type[r], sizeof(found[count].type[r]), "%s", json_string(choice, "icon"));
+            found[count].code[r] = strncmp(action, "bit:", 4) == 0 ? atoi(action + 4) : -1;
+        }
+        cJSON_Delete(rooms);
+        count++;
+    }
+    cJSON_Delete(list);
+    if (!ok || count == 0) {
+        if (ok)
+            snprintf(nabto_error, sizeof(nabto_error), "menu: no zones in %s", list_id);
+        return false;
+    }
+    if (count != zones_count || memcmp(found, zones, sizeof(found)) != 0) {
+        if (zones_count > 0)
+            printf("zones: changed\n");
+        memcpy(zones, found, sizeof(zones));
+        zones_count = count;
+        zones_moved = true;
+    }
+    return true;
+}
+
+// the zones, <mqtt-topic>/zones: {"181.B": {zone, rooms: [{room, type, code}]}, ...}
+cJSON *zones_object(const time_t ts) {
+    cJSON *object = cJSON_CreateObject(), *all = cJSON_AddObjectToObject(object, "zones");
+    for (int z = 0; z < zones_count; z++) {
+        cJSON *one = cJSON_AddObjectToObject(all, zones[z].output);
+        cJSON_AddStringToObject(one, "zone", zones[z].zone);
+        add_rooms_of_output(one, zones[z].output);
+        cJSON *room;
+        int r = 0;
+        cJSON_ArrayForEach(room, cJSON_GetObjectItemCaseSensitive(one, "rooms"))
+            cJSON_AddNumberToObject(room, "code", zones[z].code[r++]);
+    }
+    cJSON_AddNumberToObject(object, "ts", (double)ts);
+    return object;
+}
+
+void zones_publish(const time_t ts) {
+    cJSON *object = zones_object(ts);
+    publish(topic_zones, object);
+    cJSON_Delete(object);
+}
+
 // the rooms: the list (names, temperatures), then each one's state
 bool rooms_publish(const time_t ts) {
     cJSON *list = nabto_call("room_list.json?");
@@ -683,7 +888,16 @@ bool rooms_publish(const time_t ts) {
         return false;
     const cJSON *rooms = cJSON_GetObjectItemCaseSensitive(list, "rooms");
     const int count = cJSON_GetArraySize(rooms);
+    const int was = rooms_count;
     rooms_count = count < ROOMS_MAXIMUM ? count : ROOMS_MAXIMUM;
+    bool moved = rooms_count != was;
+    for (int room = 0; room < rooms_count; room++) {
+        const char *type = json_string(cJSON_GetArrayItem(rooms, room), "type");
+        moved = moved || strcmp(rooms_type[room], type) != 0;
+        snprintf(rooms_type[room], sizeof(rooms_type[room]), "%s", type);
+    }
+    if (moved && zones_count > 0)
+        zones_moved = true, zones_publish(ts); // the outputs (and zones) said afresh, with the rooms where they are now
     bool ok = true;
     for (int room = 0; room < rooms_count; room++) {
         cJSON *state = room_state(room, 0);
@@ -765,6 +979,7 @@ static const request_op_t request_ops[] = {
     { "system", "", "System Status now: the outputs, the heating circuit, the inputs", false },
     { "room", "room (0..)", "a room's state now: its temperature, mode, season, setpoint, vacation", false },
     { "log", "", "the controller's message log now", false },
+    { "zones", "", "the zones read now from the menu (Settings > Zones): each output's rooms", false },
     { "setpoint", "room (0..), tset (5..30, in 0.5) or step (+/- steps of 0.5)", "a room's setpoint, in the mode it's in (the controller keeps it for that mode)", true },
     { "mode", "room (0.. or \"all\"), mode (regular, eco, off)", "a room's mode, or every room's (as the app's for all): its setpoints are the mode's; ends a vacation", true },
     { "vacation", "room (0.. or \"all\"), until (\"YYYY-MM-DD HH:MM\", local)", "a vacation (holiday) until then, when the room goes back to its mode; a mode set ends it sooner", true },
@@ -977,6 +1192,17 @@ static bool request_handle(const char *op, const cJSON *request, cJSON *result, 
             cJSON_AddItemToObject(result, "entries", entries);
         return true;
     }
+    if (strcmp(op, "zones") == 0) {
+        if (!zones_read()) {
+            snprintf(error, error_size, "can't read the zones: %s", nabto_error);
+            return false;
+        }
+        zones_publish(now);
+        cJSON *object = zones_object(now);
+        cJSON_AddItemToObject(result, "zones", cJSON_DetachItemFromObjectCaseSensitive(object, "zones"));
+        cJSON_Delete(object);
+        return true;
+    }
     if (strcmp(op, "setpoint") == 0)
         return request_setpoint(request, result, error, error_size);
     if (strcmp(op, "mode") == 0)
@@ -1014,12 +1240,18 @@ void message_receive(const char *topic, const char *payload, const int length) {
 // said again each refresh; a line when the controller stops answering, and when it answers again
 void execute(volatile bool *running) {
     printf("executing (device='%s', interval=%d, rooms-interval=%d, log-interval=%d, refresh=%d seconds, topic='%s')\n", nabto_device, interval, rooms_interval, log_interval, refresh, mqtt_topic);
-    time_t rooms_next = 0, log_next = 0, refresh_next = 0;
+    time_t rooms_next = 0, log_next = 0, refresh_next = 0, zones_next = 0;
     bool failing = false;
     while (*running) {
         const time_t now = time(NULL);
         const bool everything = now >= refresh_next;
         const bool ok = system_publish(now, everything);
+        if (ok && (now >= zones_next || everything)) { // the zones, before the rooms (they say their zones)
+            if (zones_read())
+                zones_publish(now), zones_next = (now / refresh + 1) * refresh;
+            else
+                fprintf(stderr, "zones: can't be read (%s), will retry\n", nabto_error), zones_next = now + ZONES_RETRY;
+        }
         if (ok && now >= rooms_next)
             rooms_publish(now), rooms_next = (now / rooms_interval + 1) * rooms_interval;
         if (ok && now >= log_next)

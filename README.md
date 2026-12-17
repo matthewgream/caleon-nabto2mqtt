@@ -25,6 +25,10 @@ One of a small family of single-binary *tomqtt daemons (gqgmctomqtt, rtsptomqtt,
   `<mqtt-topic>/output/<output>`.
 - Each rooms-interval (300 s), `room_list.json` and each room's `room_state.json`, read as the app reads them (no step,
   nothing changed): to `<mqtt-topic>/room/<index>` (0-based, as caleon2mqtt's `caleon/room/<index>`).
+- At the start and each refresh, the zones: which rooms each zone valve is for, read from the menu (Expert > Settings >
+  Zones > each zone > Room, the rooms highlighted; only entered and read, nothing chosen): to `<mqtt-topic>/zones`.
+  Each output (`181.B`..`181.I`) then says its `rooms`, and each room its `zones`. The zone keeps a room by its type
+  (the icon chosen for it, and its code: CAN's `room_type`), so it follows the room when rooms move up or down the list.
 - Each log-interval (3600 s), `message_log.json`: to `<mqtt-topic>/log` when it changed.
 - At the start and each refresh (6 h, 00/06/12/18:00 UTC), `versions.json`: to `<mqtt-topic>/device`, and every output
   said again, changed or not.
@@ -45,6 +49,7 @@ All retained, each with a `ts`; `<mqtt-topic>/status` is `online`, and `offline`
 | `system` | | System Status now |
 | `room` | `room` (0..) | a room's state now |
 | `log` | | the message log now |
+| `zones` | | the zones read now: each output's rooms |
 | `setpoint` | `room`, and `tset` (5..30) or `step` (+/- steps of 0.5) | **writes**: a room's setpoint in its current mode, one step at a time (as the app's + and -), read back |
 | `mode` | `room` (0.. or `"all"`), `mode` (`regular`, `eco`, `off`) | **writes**: a room's mode, or every room's; read back. Ends a vacation |
 | `vacation` | `room` (0.. or `"all"`), `until` (`"YYYY-MM-DD HH:MM"`, local, ahead) | **writes**: a vacation (the app's holiday) until then; read back |
@@ -115,8 +120,9 @@ A `key=value` file (`--config <file>`); each key is also a `--key value` flag.
 | topic | |
 |---|---|
 | `caleon/nabto/system` | `{ts, time, outdoor, circuits: [{name, mode, target_flow, flow}], inputs: [{input, value, unit, text}], outputs: {"181.A": {label, state, on}, ...}, devices: [{name, subscriber, version}]}` |
-| `caleon/nabto/output/<output>` | `{output, label, state, on, ts}` - when it changes, and each refresh |
-| `caleon/nabto/room/<index>` | `{room, name, type, temperature, humidity, mode, season, tset, vacation, ts}` |
+| `caleon/nabto/output/<output>` | `{output, label, state, on, rooms: [{room, type}], ts}` - when it changes, and each refresh; `rooms` on a zone's |
+| `caleon/nabto/room/<index>` | `{room, name, type, temperature, humidity, mode, season, tset, vacation, zones: ["181.B"], ts}` |
+| `caleon/nabto/zones` | `{zones: {"181.B": {zone, rooms: [{room, type, code}]}, ...}, ts}` - at the start, each refresh, and when the rooms move |
 | `caleon/nabto/log` | `{entries: [{time, text}], ts}` - when it changes |
 | `caleon/nabto/device` | `{device, firmware, nabto, ts}` |
 | `caleon/nabto/status` | `online` / `offline` |

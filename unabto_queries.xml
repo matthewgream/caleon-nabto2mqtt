@@ -86,4 +86,35 @@
       </list>
     </response>
   </query>
+
+  <query name="string_list_2.json" description="get menu details for an extended list menu type" id="528">
+    <request>
+      <parameter name="id" type="raw"/>
+    </request>
+    <response format="json">
+      <list name="menu">
+        <parameter name="title" type="raw"/>
+        <parameter name="action" type="raw"/>
+        <parameter name="hold_action" type="raw"/>
+      </list>
+    </response>
+  </query>
+
+  <query name="dynamic_list_2.json" description="get menu details for an extended dynamic list menu type" id="529">
+    <request>
+      <parameter name="id" type="raw"/>
+    </request>
+    <response format="json">
+      <parameter name="hint" type="raw"/>
+      <list name="menu">
+        <parameter name="icon" type="raw"/>
+        <parameter name="icon_text" type="raw"/>
+        <parameter name="title" type="raw"/>
+        <parameter name="action" type="raw"/>
+        <parameter name="hold_action" type="raw"/>
+        <parameter name="highlighted" type="uint8"/>
+      </list>
+    </response>
+  </query>
+
 </unabto_queries>

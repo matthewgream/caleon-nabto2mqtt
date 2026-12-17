@@ -10,7 +10,7 @@ takes requests over MQTT: those read now, and a room's setpoint, mode (or every 
 Its sibling [caleon2mqtt](https://github.com/matthewgream/caleon-canbus) reads the controller's CAN bus, passively.
 The CAN bus carries the rooms (temperatures, setpoints, modes) but not the outputs, and has no documented way to
 change anything; this is the way to change it. A setpoint changed here is changed in the mode the room is in: the
-controller keeps a setpoint per mode (comfort, eco, ...), and so remembers it for that mode, as when set in the app.
+controller keeps a setpoint per mode (regular, eco, turbo, ...), and so remembers it for that mode, as when set in the app.
 
 One of a small family of single-binary *tomqtt daemons (gqgmctomqtt, rtsptomqtt, p1metertomqtt, evoaira100sg3tomqtt,
 ...) that share a key=value config, `include/` headers (MQTT, config, requests) and a Makefile.
@@ -51,7 +51,7 @@ All retained, each with a `ts`; `<mqtt-topic>/status` is `online`, and `offline`
 | `log` | | the message log now |
 | `zones` | | the zones read now: each output's rooms |
 | `setpoint` | `room`, and `tset` (5..30) or `step` (+/- steps of 0.5) | **writes**: a room's setpoint in its current mode, one step at a time (as the app's + and -), read back |
-| `mode` | `room` (0.. or `"all"`), `mode` (`regular`, `eco`, `off`) | **writes**: a room's mode, or every room's; read back. Ends a vacation |
+| `mode` | `room` (0.. or `"all"`), `mode` (`regular`, `eco`, `turbo`, `off`) | **writes**: a room's mode, or every room's; read back. Ends a vacation |
 | `vacation` | `room` (0.. or `"all"`), `until` (`"YYYY-MM-DD HH:MM"`, local, ahead) | **writes**: a vacation (the app's holiday) until then; read back |
 
 `requests=read` refuses the writes; `requests=none` takes none.
@@ -59,8 +59,8 @@ All retained, each with a `ts`; `<mqtt-topic>/status` is `online`, and `offline`
 How the controller takes them (tried on it, 2026-12-17, each checked on the CAN bus):
 
 - A mode is a profile: each mode keeps a setpoint for each room, so setting a mode sets the rooms' setpoints, and a
-  setpoint changed is kept for the mode the room is in. Its names: `regular`, `eco`, `off` (`comfort`'s isn't known yet:
-  "comfort" is ignored).
+  setpoint changed is kept for the mode the room is in. Its names: `regular`, `eco`, `turbo` (the app's comfort: CAN's 8,
+  caleon2mqtt's "comfort"), `off`; another word is ignored.
 - A vacation runs until its end, then the room goes back to its mode; while it runs the room reads `mode` "regular",
   `tset` the holiday's (5.0). Setting a mode ends it (it reads "0000-00-00 00:00", then nothing). No vacation reads `""`.
 - A room's name is its place in the list ("Room 1", ...): it can't be changed, and a room added or deleted (in the app)

@@ -14,7 +14,7 @@
  *
  * And requests (the house's huustool protocol): <mqtt-topic>/request -> <mqtt-topic>/response - ping, describe, refresh, system, room,
  * log, zones, and the writes: setpoint (a room's, in the mode it's in: the controller keeps a setpoint per mode, so it's remembered for that
- * mode, as when set in the app), mode (a room's or every room's: regular, eco, off) and vacation (until a time). <mqtt-topic>/status:
+ * mode, as when set in the app), mode (a room's or every room's: regular, eco, turbo, off) and vacation (until a time). <mqtt-topic>/status:
  * online, offline (its will). requests=read refuses the writes, none takes none.
  *
  * The connection: the Nabto client library's (Nabto 4 / uNabto, libnabto_client_api.so), a session with a self-signed profile made
@@ -981,12 +981,12 @@ static const request_op_t request_ops[] = {
     { "log", "", "the controller's message log now", false },
     { "zones", "", "the zones read now from the menu (Settings > Zones): each output's rooms", false },
     { "setpoint", "room (0..), tset (5..30, in 0.5) or step (+/- steps of 0.5)", "a room's setpoint, in the mode it's in (the controller keeps it for that mode)", true },
-    { "mode", "room (0.. or \"all\"), mode (regular, eco, off)", "a room's mode, or every room's (as the app's for all): its setpoints are the mode's; ends a vacation", true },
+    { "mode", "room (0.. or \"all\"), mode (regular, eco, turbo, off)", "a room's mode, or every room's (as the app's for all): its setpoints are the mode's; ends a vacation", true },
     { "vacation", "room (0.. or \"all\"), until (\"YYYY-MM-DD HH:MM\", local)", "a vacation (holiday) until then, when the room goes back to its mode; a mode set ends it sooner", true },
 };
 
-// the modes a room can be set to, as the controller names them (comfort's name isn't known yet)
-static const char *const ROOM_MODES[] = { "regular", "eco", "off" };
+// the modes a room can be set to, as the controller names them (the app's comfort is "turbo")
+static const char *const ROOM_MODES[] = { "regular", "eco", "turbo", "off" };
 
 static bool request_room(const cJSON *request, int *room, char *error, const size_t error_size) {
     if (rooms_count == 0 && !rooms_publish(time(NULL))) {
@@ -1056,7 +1056,7 @@ static bool request_mode(const cJSON *request, cJSON *result, char *error, const
     for (size_t i = 0; cJSON_IsString(mode) && i < sizeof(ROOM_MODES) / sizeof(ROOM_MODES[0]); i++)
         if (strcmp(mode->valuestring, ROOM_MODES[i]) == 0)
             return request_room_set(request, ROOM_MODES[i], NULL, result, error, error_size);
-    snprintf(error, error_size, "mode: regular, eco or off, please");
+    snprintf(error, error_size, "mode: regular, eco, turbo or off, please");
     return false;
 }
 

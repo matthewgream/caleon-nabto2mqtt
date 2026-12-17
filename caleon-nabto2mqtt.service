@@ -1,0 +1,19 @@
+[Unit]
+Description=caleon-nabto2mqtt - the Caleon heating controller over Nabto (System Status, rooms, setpoints) to MQTT
+Documentation=file:/opt/caleon-nabto2mqtt/README.md
+After=network-online.target mosquitto.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# the Nabto library's home: its self-signed profile, made at the first start
+StateDirectory=caleon-nabto2mqtt
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/caleon-nabto2mqtt --config /etc/default/caleon-nabto2mqtt
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

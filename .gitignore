@@ -1,0 +1,5 @@
+caleon-nabto2mqtt
+# a host config names the controller, which takes anyone on its LAN: never committed
+caleon-nabto2mqtt.*.cfg
+# Nabto's library and header (make nabto), and a test's profile
+nabto/

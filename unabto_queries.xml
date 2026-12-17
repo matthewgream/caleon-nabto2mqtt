@@ -1,0 +1,89 @@
+<?xml version="1.0"?>
+<unabto_queries
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:noNamespaceSchemaLocation="http://www.nabto.com/unabto/query_model.xsd">
+<!-- caleon-nabto2mqtt: the queries it uses, as the CALEON app defines them (SOREL's uNabto interface) -->
+
+  <query name="room_list.json" description="Read room list." id="256">
+    <request>
+    </request>
+    <response format="json">
+      <list name="rooms">
+        <parameter name="name" type="raw"/>
+        <parameter name="type" type="raw"/>
+        <parameter name="temperature" type="raw"/>
+        <parameter name="humidity" type="raw"/>
+      </list>
+    </response>
+  </query>
+
+  <query name="room_state.json" description="Read and update room state. Values are ignored if empty." id="257">
+    <request>
+      <parameter name="id" type="uint16"/>
+      <parameter name="tdelta" type="int8"/>
+      <parameter name="vacation" type="raw"/>
+      <parameter name="season" type="raw"/>
+      <parameter name="mode" type="raw"/>
+      <parameter name="name" type="raw"/>
+    </request>
+    <response format="json">
+      <parameter name="tset" type="raw"/>
+      <parameter name="vacation" type="raw"/>
+      <parameter name="season" type="raw"/>
+      <parameter name="mode" type="raw"/>
+      <parameter name="name" type="raw"/>
+    </response>
+  </query>
+
+  <query name="versions.json" description="Report firmware version, etc." id="261">
+    <request>
+    </request>
+    <response format="json">
+      <parameter name="firmware" type="raw"/>
+      <parameter name="nabto" type="raw"/>
+    </response>
+  </query>
+
+  <query name="message_log.json" description="Advanced message log." id="262">
+    <request>
+    </request>
+    <response format="json">
+      <list name="log">
+        <parameter name="dt" type="raw"/>
+        <parameter name="msg" type="raw"/>
+      </list>
+    </response>
+  </query>
+
+  <query name="action_2.json" description="get an extended menu description as a result of a menu action, empty action and id mean root menu" id="527">
+    <request>
+      <parameter name="id" type="raw"/>
+      <parameter name="action" type="raw"/>
+    </request>
+    <response format="json">
+      <parameter name="id" type="raw"/>
+      <parameter name="title" type="raw"/>
+      <parameter name="action" type="raw"/>
+      <parameter name="hold_action" type="raw"/>
+      <parameter name="back" type="raw"/>
+      <parameter name="back_hold" type="raw"/>
+      <parameter name="forward" type="raw"/>
+      <parameter name="forward_hold" type="raw"/>
+      <parameter name="type" type="raw"/>
+    </response>
+  </query>
+
+  <query name="information.json" description="get menu details for a static info menu type" id="518">
+    <request>
+      <parameter name="id" type="raw"/>
+    </request>
+    <response format="json">
+      <list name="menu">
+        <parameter name="text" type="raw"/>
+        <parameter name="alignment" type="raw"/>
+        <parameter name="action" type="raw"/>
+        <parameter name="hold_action" type="raw"/>
+      </list>
+    </response>
+  </query>
+</unabto_queries>

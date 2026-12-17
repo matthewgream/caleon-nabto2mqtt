@@ -5,7 +5,7 @@ interface the controller offers on the LAN, the one SOREL's CALEON app uses. Eve
 System Status page (as on the controller: Service values > System Status) - each output's state (181.A HC Pump,
 181.B Zone B, ...), the heating circuit's mode and target flow, the inputs - and publishes it; every 5 minutes each
 room's temperature, humidity, mode, season, setpoint and vacation; every hour the controller's message log. And it
-takes requests over MQTT: those read now, and a room's setpoint changed.
+takes requests over MQTT: those read now, and a room's setpoint, mode (or every room's) and vacation set.
 
 Its sibling [caleon2mqtt](https://github.com/matthewgream/caleon-canbus) reads the controller's CAN bus, passively.
 The CAN bus carries the rooms (temperatures, setpoints, modes) but not the outputs, and has no documented way to
@@ -18,7 +18,8 @@ One of a small family of single-binary *tomqtt daemons (gqgmctomqtt, rtsptomqtt,
 ## What it does
 
 - Opens a Nabto session with a self-signed profile, made at the first start in its home (`/var/lib/caleon-nabto2mqtt`):
-  the controller takes it on the LAN, with no account (nothing goes through SOREL's servers).
+  the controller takes it on the LAN, with no account. Now and then the library goes by SOREL's relay instead, which
+  refuses a self-signed profile: such a call is tried again (it then goes on the LAN).
 - Each interval (30 s, on the clock), System Status's pages (`action_2.json` and `information.json`, the menu's own
   queries), parsed: to `<mqtt-topic>/system`, and each output that changed (or each, at the refresh) to
   `<mqtt-topic>/output/<output>`.
@@ -45,12 +46,25 @@ All retained, each with a `ts`; `<mqtt-topic>/status` is `online`, and `offline`
 | `room` | `room` (0..) | a room's state now |
 | `log` | | the message log now |
 | `setpoint` | `room`, and `tset` (5..30) or `step` (+/- steps of 0.5) | **writes**: a room's setpoint in its current mode, one step at a time (as the app's + and -), read back |
+| `mode` | `room` (0.. or `"all"`), `mode` (`regular`, `eco`, `off`) | **writes**: a room's mode, or every room's; read back. Ends a vacation |
+| `vacation` | `room` (0.. or `"all"`), `until` (`"YYYY-MM-DD HH:MM"`, local, ahead) | **writes**: a vacation (the app's holiday) until then; read back |
 
-`requests=read` refuses `setpoint`; `requests=none` takes none. Modes (each room, and all at once) and vacations are to
-come.
+`requests=read` refuses the writes; `requests=none` takes none.
+
+How the controller takes them (tried on it, 2026-12-17, each checked on the CAN bus):
+
+- A mode is a profile: each mode keeps a setpoint for each room, so setting a mode sets the rooms' setpoints, and a
+  setpoint changed is kept for the mode the room is in. Its names: `regular`, `eco`, `off` (`comfort`'s isn't known yet:
+  "comfort" is ignored).
+- A vacation runs until its end, then the room goes back to its mode; while it runs the room reads `mode` "regular",
+  `tset` the holiday's (5.0). Setting a mode ends it (it reads "0000-00-00 00:00", then nothing). No vacation reads `""`.
+- A room's name is its place in the list ("Room 1", ...): it can't be changed, and a room added or deleted (in the app)
+  moves the others. A room gone has its retained `room/<index>` cleared.
 
 ```sh
 mosquitto_pub -t caleon/nabto/request -m '{"id":"1","op":"setpoint","room":0,"tset":21.5}'
+mosquitto_pub -t caleon/nabto/request -m '{"id":"2","op":"mode","room":"all","mode":"eco"}'
+mosquitto_pub -t caleon/nabto/request -m '{"id":"3","op":"vacation","room":"all","until":"2026-12-27 18:00"}'
 ```
 
 ## Build

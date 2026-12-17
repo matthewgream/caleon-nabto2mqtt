@@ -11,8 +11,9 @@
  * controller's message log, to <mqtt-topic>/log when it changes. Its firmware, to <mqtt-topic>/device. All retained, each with a ts.
  *
  * And requests (the house's huustool protocol): <mqtt-topic>/request -> <mqtt-topic>/response - ping, describe, refresh, system, room,
- * log, and setpoint (a room's, in the mode it's in: the controller keeps a setpoint per mode, so it's remembered for that mode, as when
- * set in the app). <mqtt-topic>/status: online, offline (its will). requests=read refuses setpoint, none takes none.
+ * log, and the writes: setpoint (a room's, in the mode it's in: the controller keeps a setpoint per mode, so it's remembered for that
+ * mode, as when set in the app), mode (a room's or every room's: regular, eco, off) and vacation (until a time). <mqtt-topic>/status:
+ * online, offline (its will). requests=read refuses the writes, none takes none.
  *
  * The connection: the Nabto client library's (Nabto 4 / uNabto, libnabto_client_api.so), a session with a self-signed profile made
  * here at the first start (nabto-home); the controller takes it on the LAN, with no account.
@@ -21,6 +22,7 @@
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+#define _GNU_SOURCE // strptime
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
@@ -70,6 +72,8 @@
 #define OUTPUTS_MAXIMUM          32
 #define ROOMS_MAXIMUM            16
 #define FAILURES_REOPEN          3     // calls failing in a row: the session's opened afresh
+#define READBACK_TRIES           6     // a mode or vacation set: read back until it shows, a second apart
+#define NABTO_ATTEMPTS           3     // a call, tried again (not when the device's application said no)
 #define REQUEST_POLL_MS          100
 
 #define SETPOINT_STEP            0.5   // a tdelta of 1: the controller's step (as the app's + and -)
@@ -274,28 +278,41 @@ static void url_raw(char *out, const size_t size, const char *text) {
     snprintf(out + n, size - n, "%%00");
 }
 
-// a call: its response (the caller's to delete), or NULL with the reason in nabto_error. A few failing in a row: the session afresh
+static const char *json_string(const cJSON *object, const char *name) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, name);
+    return cJSON_IsString(item) ? item->valuestring : "";
+}
+
+// a call: its response (the caller's to delete), or NULL with the reason in nabto_error. One that fails other than in the device's
+// application (NP_E_...) is tried again: now and then the library goes by SOREL's relay, which refuses a self-signed profile, and the
+// next goes on the LAN. A few failing in a row: the session afresh
 cJSON *nabto_call(const char *query) {
-    if (nabto_session == NULL && !nabto_open())
-        return NULL;
     char url[512];
     snprintf(url, sizeof(url), "nabto://%s/%s", nabto_device, query);
-    char *json = NULL;
-    const nabto_status_t status = nabtoRpcInvoke(nabto_session, url, &json);
-    cJSON *document = json != NULL ? cJSON_Parse(json) : NULL, *response = NULL;
-    if (status == NABTO_OK && document != NULL && cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(document, "response")))
-        response = cJSON_DetachItemFromObjectCaseSensitive(document, "response");
-    else {
-        const cJSON *problem = document ? cJSON_GetObjectItemCaseSensitive(document, "error") : NULL;
-        const cJSON *detail = problem ? cJSON_GetObjectItemCaseSensitive(problem, "detail") : NULL;
-        snprintf(nabto_error, sizeof(nabto_error), "%s: %s", query, cJSON_IsString(detail) ? detail->valuestring : nabtoStatusStr(status));
-        response = NULL;
+    cJSON *response = NULL;
+    for (int attempt = 1; attempt <= NABTO_ATTEMPTS && response == NULL; attempt++) {
+        if (nabto_session == NULL && !nabto_open())
+            break;
+        char *json = NULL;
+        const nabto_status_t status = nabtoRpcInvoke(nabto_session, url, &json);
+        cJSON *document = json != NULL ? cJSON_Parse(json) : NULL;
+        bool device = false; // the device's application said no: not worth another try
+        if (status == NABTO_OK && document != NULL && cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(document, "response")))
+            response = cJSON_DetachItemFromObjectCaseSensitive(document, "response");
+        else {
+            const cJSON *problem = document ? cJSON_GetObjectItemCaseSensitive(document, "error") : NULL;
+            const char *detail = json_string(problem, "detail"), *body = json_string(problem, "body"), *header = json_string(problem, "header");
+            device = strncmp(detail, "NP_E_", 5) == 0;
+            snprintf(nabto_error, sizeof(nabto_error), "%s: %s", query, device ? detail : *body ? body : *header ? header : nabtoStatusStr(status));
+        }
+        if (json != NULL)
+            nabtoFree(json);
+        cJSON_Delete(document);
+        if (debug)
+            printf("nabto: %s: %s (attempt %d)\n", url, response ? "ok" : nabto_error, attempt);
+        if (device)
+            break;
     }
-    if (json != NULL)
-        nabtoFree(json);
-    cJSON_Delete(document);
-    if (debug)
-        printf("nabto: %s: %s\n", url, response ? "ok" : nabto_error);
     if (response != NULL) {
         nabto_failures = 0;
         nabto_last_ok = time(NULL);
@@ -313,10 +330,6 @@ cJSON *nabto_call(const char *query) {
     return response;
 }
 
-static const char *json_string(const cJSON *object, const char *name) {
-    const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, name);
-    return cJSON_IsString(item) ? item->valuestring : "";
-}
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -614,13 +627,20 @@ bool system_publish(const time_t ts, const bool everything) {
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-int rooms_count = 0;
+int rooms_count = 0, rooms_said = ROOMS_MAXIMUM; // the rooms now, and those last published (at the start: any there might be)
 
-// a room's state as the app reads it: no step, the strings empty (nothing changed); or with a step (tdelta), its setpoint changed
-cJSON *room_state(const int room, const int tdelta) {
-    char query[256];
-    snprintf(query, sizeof(query), "room_state.json?id=%d&tdelta=%d&vacation=%%00&season=%%00&mode=%%00&name=%%00", room, tdelta);
+// a room's state, as the app reads and sets it: a string empty is left as it is, and a step (tdelta) of 0 leaves the setpoint. A mode
+// set ends a vacation; a vacation set ("YYYY-MM-DD HH:MM") starts one
+cJSON *room_set(const int room, const int tdelta, const char *mode, const char *vacation) {
+    char query[384], mode_raw[64], vacation_raw[96];
+    url_raw(mode_raw, sizeof(mode_raw), mode ? mode : "");
+    url_raw(vacation_raw, sizeof(vacation_raw), vacation ? vacation : "");
+    snprintf(query, sizeof(query), "room_state.json?id=%d&tdelta=%d&vacation=%s&season=%%00&mode=%s&name=%%00", room, tdelta, vacation_raw, mode_raw);
     return nabto_call(query);
+}
+
+cJSON *room_state(const int room, const int tdelta) {
+    return room_set(room, tdelta, NULL, NULL);
 }
 
 static double setpoint_of(const cJSON *state) {
@@ -675,6 +695,14 @@ bool rooms_publish(const time_t ts) {
         cJSON_Delete(state);
     }
     cJSON_Delete(list);
+    for (int room = rooms_count; room < rooms_said; room++) { // a room gone (or one left from before): its retained topic cleared
+        char topic[160];
+        snprintf(topic, sizeof(topic), "%s/room/%d", mqtt_topic, room);
+        mqtt_send(topic, "", 0);
+    }
+    if (rooms_said != ROOMS_MAXIMUM && rooms_said != rooms_count)
+        printf("rooms: %d (were %d)\n", rooms_count, rooms_said);
+    rooms_said = rooms_count;
     return ok;
 }
 
@@ -738,7 +766,12 @@ static const request_op_t request_ops[] = {
     { "room", "room (0..)", "a room's state now: its temperature, mode, season, setpoint, vacation", false },
     { "log", "", "the controller's message log now", false },
     { "setpoint", "room (0..), tset (5..30, in 0.5) or step (+/- steps of 0.5)", "a room's setpoint, in the mode it's in (the controller keeps it for that mode)", true },
+    { "mode", "room (0.. or \"all\"), mode (regular, eco, off)", "a room's mode, or every room's (as the app's for all): its setpoints are the mode's; ends a vacation", true },
+    { "vacation", "room (0.. or \"all\"), until (\"YYYY-MM-DD HH:MM\", local)", "a vacation (holiday) until then, when the room goes back to its mode; a mode set ends it sooner", true },
 };
+
+// the modes a room can be set to, as the controller names them (comfort's name isn't known yet)
+static const char *const ROOM_MODES[] = { "regular", "eco", "off" };
 
 static bool request_room(const cJSON *request, int *room, char *error, const size_t error_size) {
     if (rooms_count == 0 && !rooms_publish(time(NULL))) {
@@ -746,6 +779,87 @@ static bool request_room(const cJSON *request, int *room, char *error, const siz
         return false;
     }
     return request_integer(request, "room", 0, rooms_count - 1, room, error, error_size);
+}
+
+// a request's rooms: one (room: 0..) or every one (room: "all"), as first..last
+static bool request_rooms(const cJSON *request, int *first, int *last, char *error, const size_t error_size) {
+    const cJSON *room = cJSON_GetObjectItemCaseSensitive(request, "room");
+    if (cJSON_IsString(room) && strcmp(room->valuestring, "all") == 0) {
+        if (rooms_count == 0 && !rooms_publish(time(NULL))) {
+            snprintf(error, error_size, "can't read the rooms: %s", nabto_error);
+            return false;
+        }
+        *first = 0, *last = rooms_count - 1;
+        return true;
+    }
+    if (!request_room(request, first, error, error_size))
+        return false;
+    *last = *first;
+    return true;
+}
+
+// the rooms set (a mode, or a vacation), each read back and checked; the rooms published afresh
+static bool request_room_set(const cJSON *request, const char *mode, const char *vacation, cJSON *result, char *error, const size_t error_size) {
+    int first, last;
+    if (!request_rooms(request, &first, &last, error, error_size))
+        return false;
+    cJSON *rooms = cJSON_AddArrayToObject(result, "rooms");
+    int failed = 0;
+    for (int room = first; room <= last; room++) {
+        cJSON *set = room_set(room, 0, mode, vacation), *now = NULL;
+        bool ok = false;
+        for (int read = 0; set != NULL && !ok && read < READBACK_TRIES; read++) { // a vacation ended shows a moment later
+            if (read > 0)
+                sleep(1);
+            cJSON_Delete(now);
+            now = room_state(room, 0);
+            ok = now != NULL && strcmp(json_string(now, mode ? "mode" : "vacation"), mode ? mode : vacation) == 0;
+        }
+        cJSON *one = now ? room_object(time(NULL), room, NULL, now) : cJSON_CreateObject();
+        if (now == NULL)
+            cJSON_AddNumberToObject(one, "room", room);
+        cJSON_AddBoolToObject(one, "ok", ok);
+        if (!ok) {
+            cJSON_AddStringToObject(one, "error", now ? "not taken (read back otherwise)" : nabto_error);
+            failed++;
+        }
+        cJSON_AddItemToArray(rooms, one);
+        printf("%s: room %d, %s%s\n", mode ? "mode" : "vacation", room, mode ? mode : vacation, ok ? "" : " - not taken");
+        cJSON_Delete(set);
+        cJSON_Delete(now);
+    }
+    rooms_publish(time(NULL));
+    if (failed > 0) {
+        snprintf(error, error_size, "%d of %d rooms not set", failed, last - first + 1);
+        return false;
+    }
+    return true;
+}
+
+static bool request_mode(const cJSON *request, cJSON *result, char *error, const size_t error_size) {
+    const cJSON *mode = cJSON_GetObjectItemCaseSensitive(request, "mode");
+    for (size_t i = 0; cJSON_IsString(mode) && i < sizeof(ROOM_MODES) / sizeof(ROOM_MODES[0]); i++)
+        if (strcmp(mode->valuestring, ROOM_MODES[i]) == 0)
+            return request_room_set(request, ROOM_MODES[i], NULL, result, error, error_size);
+    snprintf(error, error_size, "mode: regular, eco or off, please");
+    return false;
+}
+
+// until: "YYYY-MM-DD HH:MM", local, in the future
+static bool request_vacation(const cJSON *request, cJSON *result, char *error, const size_t error_size) {
+    const cJSON *until = cJSON_GetObjectItemCaseSensitive(request, "until");
+    struct tm when = { 0 };
+    const char *end = cJSON_IsString(until) && strlen(until->valuestring) == 16 ? strptime(until->valuestring, "%Y-%m-%d %H:%M", &when) : NULL;
+    if (end == NULL || *end != '\0') {
+        snprintf(error, error_size, "until: \"YYYY-MM-DD HH:MM\" (local), please");
+        return false;
+    }
+    when.tm_isdst = -1;
+    if (mktime(&when) <= time(NULL)) {
+        snprintf(error, error_size, "until: %s has passed", until->valuestring);
+        return false;
+    }
+    return request_room_set(request, NULL, until->valuestring, result, error, error_size);
 }
 
 // to tset (or by step): one step at a time, as the app's + and -, then read back
@@ -865,6 +979,10 @@ static bool request_handle(const char *op, const cJSON *request, cJSON *result, 
     }
     if (strcmp(op, "setpoint") == 0)
         return request_setpoint(request, result, error, error_size);
+    if (strcmp(op, "mode") == 0)
+        return request_mode(request, result, error, error_size);
+    if (strcmp(op, "vacation") == 0)
+        return request_vacation(request, result, error, error_size);
     snprintf(error, error_size, "no op '%s'", op);
     return false;
 }
